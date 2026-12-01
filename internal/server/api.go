@@ -392,6 +392,11 @@ func (d *discardResponseWriter) WriteHeader(status int) {
 // startPreload fires a background GET / at every model named in
 // Hooks.OnStartup.Preload so they are warm before the first real request.
 // Preload names are already resolved to real model IDs by config loading.
+//
+// The GET / only triggers the swap. Success is judged by whether the model's
+// process reached StateReady, not by the upstream's response: many upstreams
+// (llama-server built without its web UI, kokoro-fastapi, ...) answer "/"
+// with 404 even though they are up and serving.
 func (s *Server) startPreload() {
 	models := s.cfg.Hooks.OnStartup.Preload
 	if len(models) == 0 {
@@ -418,24 +423,13 @@ func (s *Server) startPreload() {
 			dw := &discardResponseWriter{status: http.StatusOK}
 			s.local.ServeHTTP(dw, req)
 
-			success := dw.status < http.StatusBadRequest
+			success := s.local.RunningModels()[modelID] == process.StateReady
 			if !success {
-				s.logs.ProxyLogs.Errorf("failed to preload model %s: status %d", modelID, dw.status)
+				s.logs.ProxyLogs.Errorf("failed to preload model %s: not ready (status %d)", modelID, dw.status)
 			}
 			event.Emit(swaputil.ModelPreloadedEvent{ModelName: modelID, Success: success})
 		}
 	}()
-}
-
-// handleMetrics serves Prometheus-format performance metrics. Returns 503 when
-// performance monitoring is disabled.
-func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	if s.perf == nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		w.Write([]byte("# performance monitor not available\n"))
-		return
-	}
-	s.perf.MetricsHandler().ServeHTTP(w, r)
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
